@@ -19,7 +19,13 @@ $payload = Join-Path $buildRoot 'payload'
 $repoToolRoot = Join-Path $repoRoot '.build/installer-tools'
 $toolRoot = if (Test-Path -LiteralPath (Join-Path $repoToolRoot 'InnoSetup/ISCC.exe') -PathType Leaf) { $repoToolRoot } else { Join-Path $projectRoot '.build/installer-tools' }
 $artifactRoot = Join-Path $projectRoot ('releases/' + $version)
-$outputRoot = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { $artifactRoot }
+$outputRoot = if ($OutputDirectory) {
+    [IO.Path]::GetFullPath($OutputDirectory)
+} else {
+    # Keep the runnable installer outside the source tree. Inno Setup can fail
+    # before the wizard opens when its loader is launched from that tree.
+    Join-Path $env:USERPROFILE ('Downloads/ScreenNoteLite-' + $version)
+}
 if ($outputRoot.StartsWith($payload + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or $outputRoot -eq $payload) {
     throw 'The installer output must be outside its payload directory.'
 }
@@ -183,6 +189,14 @@ $installer = Join-Path $outputRoot ($filename + '.exe')
 if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw 'The installer file was not produced.' }
 $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
 [IO.File]::WriteAllText($installer + '.sha256', $hash + '  ' + [IO.Path]::GetFileName($installer) + "`n", [Text.UTF8Encoding]::new($false))
+if (-not $OutputDirectory) {
+    New-Item -ItemType Directory -Force -Path $artifactRoot | Out-Null
+    Copy-Item -LiteralPath $installer, ($installer + '.sha256') -Destination $artifactRoot -Force
+    $archivedInstaller = Join-Path $artifactRoot ([IO.Path]::GetFileName($installer))
+    if ((Get-FileHash -LiteralPath $archivedInstaller -Algorithm SHA256).Hash -ne $hash) {
+        throw 'Installer copy in the release directory does not match the build.'
+    }
+}
 $report = [ordered]@{ status = 'built'; version = $version; architecture = 'win-x64'; runtime = $(if ($FrameworkDependent) { 'shared .NET 10 Desktop Runtime' } else { $RuntimeVersion }); selfContained = (-not $FrameworkDependent); file = $installer; bytes = (Get-Item -LiteralPath $installer).Length; sha256 = $hash; payloadFiles = $files.Count; payloadBytes = ($files | Measure-Object Length -Sum).Sum; trimmedBytes = $trimmedBytes; payloadBytesBeforeTrim = $payloadBytesBeforeTrim; compiler = [Diagnostics.FileVersionInfo]::GetVersionInfo($CompilerPath).ProductVersion }
 $report | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $buildRoot 'build-report.json') -Encoding UTF8
 $report | ConvertTo-Json -Depth 4

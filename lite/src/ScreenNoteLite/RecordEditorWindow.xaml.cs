@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using IOPath = System.IO.Path;
 using System.Threading.Tasks;
 using System.Windows;
@@ -9,6 +10,9 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
+using Drawing = System.Drawing;
+using Drawing2D = System.Drawing.Drawing2D;
+using DrawingImaging = System.Drawing.Imaging;
 
 namespace ScreenNote;
 
@@ -696,6 +700,19 @@ public partial class RecordEditorWindow : Window
         var size = Fit(crop, step.Edge);
         var stride = size.Width * 4;
         var fullPatch = new Int32Rect(0, 0, size.Width, size.Height);
+        var needsScale = crop.Width != size.Width || crop.Height != size.Height;
+        using var scaleSource = needsScale ? new Drawing.Bitmap(crop.Width, crop.Height, DrawingImaging.PixelFormat.Format32bppRgb) : null;
+        using var scaleTarget = needsScale ? new Drawing.Bitmap(size.Width, size.Height, DrawingImaging.PixelFormat.Format32bppRgb) : null;
+        using var scaleGraphics = scaleTarget != null ? Drawing.Graphics.FromImage(scaleTarget) : null;
+        using var scaleAttributes = needsScale ? new DrawingImaging.ImageAttributes() : null;
+        if (scaleGraphics != null && scaleAttributes != null)
+        {
+            scaleGraphics.CompositingMode = Drawing2D.CompositingMode.SourceCopy;
+            scaleGraphics.CompositingQuality = Drawing2D.CompositingQuality.HighQuality;
+            scaleGraphics.InterpolationMode = Drawing2D.InterpolationMode.HighQualityBicubic;
+            scaleGraphics.PixelOffsetMode = Drawing2D.PixelOffsetMode.HighQuality;
+            scaleAttributes.SetWrapMode(Drawing2D.WrapMode.TileFlipXY);
+        }
         using (var source = RecordSource.Open(sourcePath))
         using (var stream = File.Create(partial))
         {
@@ -703,18 +720,17 @@ public partial class RecordEditorWindow : Window
             var nextSlot = 0L;
             var interval = Math.Max(1, TimeSpan.TicksPerSecond / Math.Max(1, step.Fps) * speed);
             var total = ToOutputTicks((end - start).Ticks, speed);
-            BitmapSource? pendingImage = null;
-            var pendingPatch = fullPatch;
-            var pendingPixels = new byte[stride * size.Height];
+            var canvasPixels = new byte[stride * size.Height];
             var currentPixels = new byte[stride * size.Height];
-            var hasPendingPixels = false;
+            var pendingPatch = fullPatch;
+            var hasPending = false;
             var writtenCentiseconds = 0;
             void FlushPending(long until)
             {
-                if (pendingImage == null) return;
+                if (!hasPending) return;
                 var target = (int)Math.Round(until * 100.0 / TimeSpan.TicksPerSecond);
                 var delay = Math.Max(1, target - writtenCentiseconds);
-                writer.Append(new CroppedBitmap(pendingImage, pendingPatch), delay, step.Colors,
+                writer.Append(SliceBgr32(canvasPixels, stride, pendingPatch), delay, step.Colors,
                     pendingPatch.X, pendingPatch.Y);
                 writtenCentiseconds += delay;
             }
@@ -723,24 +739,95 @@ public partial class RecordEditorWindow : Window
                 if (relative.Ticks < nextSlot) return true;
                 nextSlot += interval;
                 var outputTime = ToOutputTicks(relative.Ticks, speed);
-                var current = Resize(Crop(frame, crop), size.Width, size.Height);
-                current.CopyPixels(currentPixels, stride, 0);
-                var difference = hasPendingPixels
-                    ? Difference(pendingPixels, currentPixels, size.Width, size.Height, tolerance)
+                CopyFrameBgr32(Crop(frame, crop), size, currentPixels, scaleSource, scaleTarget, scaleGraphics, scaleAttributes);
+                var difference = hasPending
+                    ? Difference(canvasPixels, currentPixels, size.Width, size.Height, tolerance)
                     : fullPatch;
-                if (hasPendingPixels && difference.IsEmpty) return true; // Identical frame: delay merges into the pending patch.
+                if (hasPending && difference.IsEmpty) return true; // Identical frame: delay merges into the pending patch.
                 FlushPending(outputTime);
-                pendingImage = current;
+                // Only update pixels inside the emitted patch so small tolerated changes cannot drift silently outside it.
+                CopyRect(currentPixels, canvasPixels, stride, difference);
                 pendingPatch = difference;
-                (pendingPixels, currentPixels) = (currentPixels, pendingPixels);
-                hasPendingPixels = true;
+                hasPending = true;
                 return true;
             });
-            if (pendingImage == null) throw new InvalidOperationException("选定的时间段里没有可导出的画面。");
+            if (!hasPending) throw new InvalidOperationException("选定的时间段里没有可导出的画面。");
             FlushPending(total);
             writer.Dispose();
         }
         return new FileInfo(partial).Length;
+    }
+
+    // Normalizes any source frame (including Indexed8 GIF frames) to 32-bit Bgr32 on any thread without WPF Visual affinity.
+    private static void CopyFrameBgr32(BitmapSource image, Drawing.Size size, byte[] destination,
+        Drawing.Bitmap? scaleSource, Drawing.Bitmap? scaleTarget, Drawing.Graphics? scaleGraphics,
+        DrawingImaging.ImageAttributes? scaleAttributes)
+    {
+        var bgr = image.Format == PixelFormats.Bgr32 || image.Format == PixelFormats.Bgra32
+            ? image
+            : new FormatConvertedBitmap(image, PixelFormats.Bgr32, null, 0);
+        var targetStride = size.Width * 4;
+        if (bgr.PixelWidth == size.Width && bgr.PixelHeight == size.Height)
+        {
+            bgr.CopyPixels(destination, targetStride, 0);
+            return;
+        }
+        if (scaleSource == null || scaleTarget == null || scaleGraphics == null || scaleAttributes == null)
+            throw new InvalidOperationException("GIF 缩放缓冲区未初始化。");
+        var srcBounds = new Drawing.Rectangle(0, 0, bgr.PixelWidth, bgr.PixelHeight);
+        var srcBits = scaleSource.LockBits(srcBounds, DrawingImaging.ImageLockMode.WriteOnly, DrawingImaging.PixelFormat.Format32bppRgb);
+        try { bgr.CopyPixels(Int32Rect.Empty, srcBits.Scan0, srcBits.Stride * bgr.PixelHeight, srcBits.Stride); }
+        finally { scaleSource.UnlockBits(srcBits); }
+        scaleGraphics.DrawImage(scaleSource, new Drawing.Rectangle(0, 0, size.Width, size.Height),
+            0, 0, bgr.PixelWidth, bgr.PixelHeight, Drawing.GraphicsUnit.Pixel, scaleAttributes);
+        var dstBounds = new Drawing.Rectangle(0, 0, size.Width, size.Height);
+        var dstBits = scaleTarget.LockBits(dstBounds, DrawingImaging.ImageLockMode.ReadOnly, DrawingImaging.PixelFormat.Format32bppRgb);
+        try
+        {
+            if (dstBits.Stride == targetStride) Marshal.Copy(dstBits.Scan0, destination, 0, destination.Length);
+            else
+            {
+                for (var y = 0; y < size.Height; y++)
+                    Marshal.Copy(dstBits.Scan0 + y * dstBits.Stride, destination, y * targetStride, targetStride);
+            }
+        }
+        finally { scaleTarget.UnlockBits(dstBits); }
+    }
+
+    private static void CopyRect(byte[] source, byte[] destination, int stride, Int32Rect rect)
+    {
+        if (rect.X == 0 && rect.Y == 0 && rect.Width * 4 == stride && rect.Height * stride == source.Length)
+        {
+            Buffer.BlockCopy(source, 0, destination, 0, source.Length);
+            return;
+        }
+        var rowBytes = rect.Width * 4;
+        var xOffset = rect.X * 4;
+        for (var y = rect.Y; y < rect.Y + rect.Height; y++)
+        {
+            var offset = y * stride + xOffset;
+            Buffer.BlockCopy(source, offset, destination, offset, rowBytes);
+        }
+    }
+
+    private static BitmapSource SliceBgr32(byte[] canvas, int stride, Int32Rect rect)
+    {
+        BitmapSource image;
+        if (rect.X == 0 && rect.Y == 0 && rect.Width * 4 == stride && rect.Height * stride == canvas.Length)
+        {
+            image = BitmapSource.Create(rect.Width, rect.Height, 96, 96, PixelFormats.Bgr32, null, canvas, stride);
+        }
+        else
+        {
+            var patchStride = rect.Width * 4;
+            var slice = new byte[patchStride * rect.Height];
+            var xOffset = rect.X * 4;
+            for (var y = 0; y < rect.Height; y++)
+                Buffer.BlockCopy(canvas, (rect.Y + y) * stride + xOffset, slice, y * patchStride, patchStride);
+            image = BitmapSource.Create(rect.Width, rect.Height, 96, 96, PixelFormats.Bgr32, null, slice, patchStride);
+        }
+        image.Freeze();
+        return image;
     }
 
     // Bounding box of pixels that changed more than the tolerance; empty means the frame repeats the previous one.
@@ -868,21 +955,6 @@ public partial class RecordEditorWindow : Window
         var cropped = new CroppedBitmap(image, crop);
         cropped.Freeze();
         return cropped;
-    }
-
-    private static BitmapSource Resize(BitmapSource image, int width, int height)
-    {
-        if (image.PixelWidth == width && image.PixelHeight == height) return image;
-        var visual = new DrawingVisual();
-        using (var context = visual.RenderOpen())
-        {
-            RenderOptions.SetBitmapScalingMode(visual, BitmapScalingMode.HighQuality);
-            context.DrawImage(image, new Rect(0, 0, width, height));
-        }
-        var target = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
-        target.Render(visual);
-        target.Freeze();
-        return target;
     }
 
     private static string Clock(TimeSpan value)

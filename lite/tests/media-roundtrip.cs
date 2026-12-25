@@ -4,10 +4,12 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using ScreenNote;
+using Drawing = System.Drawing;
 
 internal static class MediaRoundtrip
 {
@@ -84,6 +86,7 @@ internal static class MediaRoundtrip
             {
                 var decoder = new GifBitmapDecoder(stream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
                 Check(decoder.Frames.Count <= 11, "Busy GIF export lowers the frame rate to reach the target");
+                Check(decoder.Frames.Count < 2 || decoder.Frames[1].PixelWidth > 64, "Busy GIF delta frames cover the full changed width");
                 Check(Math.Abs(GifCentiseconds(decoder) - 100) <= 10, "Busy GIF keeps one second of playback");
             }
             Check(new FileInfo(busyGif).Length <= 100_000, "Busy GIF export meets the reduced target");
@@ -102,6 +105,7 @@ internal static class MediaRoundtrip
             foreach (var second in new[] { .9, .1, 1.5, 0.0 })
                 Check(reader.GetType().GetMethod("ReadAt", PrivateInstance)!.Invoke(reader, new object[] {TimeSpan.FromSeconds(second)}) is BitmapSource, "Repeated forward/backward seeks remain usable");
             CheckUnalignedFrames(directory, sourceType, editor);
+            CheckDeltaGifAccuracy(directory, sourceType, editor);
             File.WriteAllText(Path.Combine(directory, "result.txt"), "PASS: " + _checks + " media round-trip checks.");
             return 0;
         }
@@ -145,6 +149,135 @@ internal static class MediaRoundtrip
                 Check(left[channel] > 200 && left[2 - channel] < 45 && left[1] < 45
                     && right[1] > 200 && right[0] < 45 && right[2] < 45, description + ", row " + y);
             }
+        }
+    }
+
+    private static void CheckDeltaGifAccuracy(string directory, Type sourceType, Type editor)
+    {
+        var exportGif = editor.GetMethod("ExportGif", PrivateStatic)!;
+        var writerType = AppAssembly.GetType("ScreenNote.AnimatedGifWriter")!;
+        var append = writerType.GetMethod("Append", PrivateInstance)!;
+
+        void WriteFrames(string path, int width, int height, int count, int delayCs, Action<int, byte[]> draw)
+        {
+            using var stream = File.Create(path);
+            var writer = (IDisposable)Activator.CreateInstance(writerType, PrivateInstance, null, new object[] { stream, width, height }, null)!;
+            try
+            {
+                var pixels = new byte[width * height * 4];
+                for (var frame = 0; frame < count; frame++)
+                {
+                    draw(frame, pixels);
+                    var image = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgr32, null, pixels, width * 4);
+                    image.Freeze();
+                    append.Invoke(writer, new object[] { image, delayCs, 256, 0, 0 });
+                }
+            }
+            finally { writer.Dispose(); }
+        }
+
+        static void Fill(byte[] pixels, int width, int height, int rx, int ry, int rw, int rh, byte r, byte g, byte b)
+        {
+            for (var y = Math.Max(0, ry); y < Math.Min(height, ry + rh); y++)
+            for (var x = Math.Max(0, rx); x < Math.Min(width, rx + rw); x++)
+            {
+                var index = (y * width + x) * 4;
+                pixels[index] = b; pixels[index + 1] = g; pixels[index + 2] = r; pixels[index + 3] = 255;
+            }
+        }
+
+        // 1. Even-dimension GIF (no resize in step 0 -> Indexed8 source): white block in center/right disappears.
+        var evenSource = Path.Combine(directory, "even-modal-source.gif");
+        WriteFrames(evenSource, 400, 200, 6, 10, (frame, pixels) =>
+        {
+            Fill(pixels, 400, 200, 0, 0, 400, 200, 30, 40, 60);
+            if (frame < 2) Fill(pixels, 400, 200, 150, 40, 180, 120, 255, 255, 255);
+            else Fill(pixels, 400, 200, 150, 40, 180, 120, 40, 190, 90);
+        });
+        var evenOutput = Path.Combine(directory, "even-modal-export.gif");
+        Task.Run(() => exportGif.Invoke(null, new object?[]
+            { evenSource, evenOutput, TimeSpan.Zero, TimeSpan.FromSeconds(0.6), new Int32Rect(0, 0, 400, 200), 15, 10L * 1024 * 1024, 1, null })).GetAwaiter().GetResult();
+        using (var image = Drawing.Image.FromFile(evenOutput))
+        {
+            var count = image.GetFrameCount(Drawing.Imaging.FrameDimension.Time);
+            Check(count >= 2, "Even-dimension Indexed8 GIF updates past frame 0");
+            image.SelectActiveFrame(Drawing.Imaging.FrameDimension.Time, count - 1);
+            using var last = new Drawing.Bitmap(image);
+            var center = last.GetPixel(220, 100);
+            var right = last.GetPixel(310, 100);
+            Check(center.G > 150 && center.R < 80 && right.G > 150 && right.R < 80,
+                "Even-dimension GIF updates center and right three-quarters without leaving a stuck white block");
+        }
+
+        // 2. Re-opening the delta-encoded GIF in RecordSource composites sub-frames to full canvas dimensions.
+        var open = sourceType.GetMethod("Open", PrivateStatic)!;
+        var preview = sourceType.GetMethod("PreviewGifFrame", PrivateInstance)!;
+        var read = sourceType.GetMethod("Read", PrivateInstance)!;
+        using (var reopened = (IDisposable)open.Invoke(null, new object[] { evenOutput })!)
+        {
+            var lastPreview = (BitmapSource)preview.Invoke(reopened, new object[] { TimeSpan.FromSeconds(0.5) })!;
+            Check(lastPreview.PixelWidth == 400 && lastPreview.PixelHeight == 200,
+                "RecordSource composites delta GIF preview frames to full canvas size");
+            var bg = Pixel(lastPreview, 20, 20);
+            var center = Pixel(lastPreview, 220, 100);
+            Check(bg[2] < 60 && bg[0] > 40 && center[1] > 150 && center[2] < 80,
+                "RecordSource delta GIF preview retains static background and updated center");
+            BitmapSource? trimmedFrame = null;
+            read.Invoke(reopened, new object[]
+            {
+                TimeSpan.FromSeconds(0.35), TimeSpan.FromSeconds(0.6),
+                (Func<BitmapSource, TimeSpan, bool>)((frame, _) => { trimmedFrame = frame; return true; })
+            });
+            Check(trimmedFrame != null && trimmedFrame.PixelWidth == 400 && trimmedFrame.PixelHeight == 200,
+                "RecordSource.Read composites delta GIF frames even when trimmed past frame 0");
+            var trimmedCenter = Pixel(trimmedFrame!, 220, 100);
+            Check(trimmedCenter[1] > 150 && trimmedCenter[2] < 80,
+                "RecordSource.Read preserves composited center pixels after trimming");
+        }
+
+        // 3. Slow fade-out of a white center block (<= tolerance 8 per frame) while another region moves.
+        var fadeSource = Path.Combine(directory, "fade-modal-source.gif");
+        WriteFrames(fadeSource, 320, 200, 48, 7, (frame, pixels) =>
+        {
+            Fill(pixels, 320, 200, 0, 0, 320, 200, 30, 40, 60);
+            Fill(pixels, 320, 200, 12 + frame, 20, 12, 12, 230, 190, 40);
+            var step = Math.Min(45, frame);
+            var r = (byte)(255 - step * 5);
+            var g = (byte)(255 - step * 4);
+            var b = (byte)(255 - step * 4);
+            Fill(pixels, 320, 200, 110, 50, 100, 100, r, g, b);
+        });
+        var fadeOutput = Path.Combine(directory, "fade-modal-export.gif");
+        Task.Run(() => exportGif.Invoke(null, new object?[]
+            { fadeSource, fadeOutput, TimeSpan.Zero, TimeSpan.FromSeconds(3.3), new Int32Rect(0, 0, 320, 200), 15, 10L * 1024 * 1024, 1, null })).GetAwaiter().GetResult();
+        using (var image = Drawing.Image.FromFile(fadeOutput))
+        {
+            image.SelectActiveFrame(Drawing.Imaging.FrameDimension.Time, image.GetFrameCount(Drawing.Imaging.FrameDimension.Time) - 1);
+            using var last = new Drawing.Bitmap(image);
+            var center = last.GetPixel(160, 100);
+            Check(center.R < 70 && center.G < 110 && center.B < 110,
+                "Tolerated delta export tracks canvas pixels so slow fades do not leave a stuck white block");
+        }
+
+        // 4. Odd-dimension GIF exported on a background thread (exercises GDI+ scaling path).
+        var oddSource = Path.Combine(directory, "odd-scale-source.gif");
+        WriteFrames(oddSource, 301, 201, 5, 10, (frame, pixels) =>
+        {
+            Fill(pixels, 301, 201, 0, 0, 301, 201, 25, 35, 55);
+            Fill(pixels, 301, 201, 100 + frame * 25, 60, 60, 60, 230, 70, 50);
+        });
+        var oddOutput = Path.Combine(directory, "odd-scale-export.gif");
+        Task.Run(() => exportGif.Invoke(null, new object?[]
+            { oddSource, oddOutput, TimeSpan.Zero, TimeSpan.FromSeconds(0.5), new Int32Rect(0, 0, 301, 201), 15, 10L * 1024 * 1024, 1, null })).GetAwaiter().GetResult();
+        using (var image = Drawing.Image.FromFile(oddOutput))
+        {
+            Check(image.Width == 300 && image.Height == 200, "Odd-dimension GIF scales cleanly to even output size");
+            image.SelectActiveFrame(Drawing.Imaging.FrameDimension.Time, image.GetFrameCount(Drawing.Imaging.FrameDimension.Time) - 1);
+            using var last = new Drawing.Bitmap(image);
+            var moved = last.GetPixel(220, 90);
+            var oldPos = last.GetPixel(110, 90);
+            Check(moved.R > 180 && moved.B < 90 && oldPos.R < 60 && oldPos.B < 90,
+                "Scaled background GIF export preserves updated positions cleanly");
         }
     }
 

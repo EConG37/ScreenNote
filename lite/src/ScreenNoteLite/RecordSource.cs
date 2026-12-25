@@ -21,6 +21,10 @@ internal sealed class RecordSource : IDisposable
     private Mp4FrameReader? _mp4;
     private readonly List<TimeSpan> _gifTimes = new();
     private readonly List<BitmapSource> _thumbnails = new();
+    private bool _gifNeedsComposite;
+    private GifCompositor? _previewCompositor;
+    private int _previewFrameIndex = -1;
+    private BitmapSource? _previewSnapshot;
 
     private RecordSource(string path, RecordMode mode) { Path = path; Mode = mode; }
 
@@ -45,22 +49,48 @@ internal sealed class RecordSource : IDisposable
     {
         _gif = new GifBitmapDecoder(new Uri(Path), BitmapCreateOptions.None, BitmapCacheOption.None);
         if (_gif!.Frames.Count == 0) throw new InvalidOperationException("这个 GIF 里没有可用的画面。");
-        Size = new Drawing.Size(_gif.Frames[0].PixelWidth, _gif.Frames[0].PixelHeight);
+        var canvasWidth = MetaUInt16(_gif.Metadata, "/logscrdesc/Width") ?? _gif.Frames[0].PixelWidth;
+        var canvasHeight = MetaUInt16(_gif.Metadata, "/logscrdesc/Height") ?? _gif.Frames[0].PixelHeight;
+        Size = new Drawing.Size(Math.Max(1, canvasWidth), Math.Max(1, canvasHeight));
         var total = TimeSpan.Zero;
         foreach (var item in _gif.Frames)
         {
             _gifTimes.Add(total);
             total += Delay(item);
+            if (!_gifNeedsComposite && NeedsComposite(item, Size.Width, Size.Height)) _gifNeedsComposite = true;
         }
         Duration = total > TimeSpan.Zero ? total : TimeSpan.FromSeconds(_gif.Frames.Count / 10.0);
-        Poster = _gif.Frames[0];
-        // One ascending pass: grab the frame covering each thumbnail slot.
-        var slot = 0;
-        for (var index = 0; index < _gif.Frames.Count && slot < ThumbnailCount; index++)
+        if (!_gifNeedsComposite)
         {
-            if (_gifTimes[index] < TimeSpan.FromTicks(Duration.Ticks * slot / ThumbnailCount)) continue;
-            _thumbnails.Add(Scale(_gif.Frames[index], 132));
-            slot++;
+            Poster = _gif.Frames[0];
+            // One ascending pass: grab the frame covering each thumbnail slot.
+            var slot = 0;
+            for (var index = 0; index < _gif.Frames.Count && slot < ThumbnailCount; index++)
+            {
+                if (_gifTimes[index] < TimeSpan.FromTicks(Duration.Ticks * slot / ThumbnailCount)) continue;
+                _thumbnails.Add(Scale(_gif.Frames[index], 132));
+                slot++;
+            }
+            return;
+        }
+        var compositor = new GifCompositor(Size.Width, Size.Height);
+        var compositeSlot = 0;
+        for (var index = 0; index < _gif.Frames.Count; index++)
+        {
+            compositor.Step(_gif.Frames[index]);
+            BitmapSource? snapshot = null;
+            if (index == 0)
+            {
+                snapshot = compositor.Snapshot();
+                Poster = snapshot;
+            }
+            if (compositeSlot < ThumbnailCount && _gifTimes[index] >= TimeSpan.FromTicks(Duration.Ticks * compositeSlot / ThumbnailCount))
+            {
+                snapshot ??= compositor.Snapshot();
+                _thumbnails.Add(Scale(snapshot, 132));
+                compositeSlot++;
+            }
+            if (compositeSlot >= ThumbnailCount && Poster != null) break;
         }
     }
 
@@ -181,7 +211,21 @@ internal sealed class RecordSource : IDisposable
         if (_gif == null) return null;
         var index = _gifTimes.BinarySearch(Clamp(time));
         if (index < 0) index = ~index - 1;
-        return _gif.Frames[Math.Clamp(index, 0, _gif.Frames.Count - 1)];
+        index = Math.Clamp(index, 0, _gif.Frames.Count - 1);
+        if (!_gifNeedsComposite) return _gif.Frames[index];
+        if (index == _previewFrameIndex && _previewSnapshot != null) return _previewSnapshot;
+        if (_previewCompositor == null || index < _previewFrameIndex)
+        {
+            _previewCompositor = new GifCompositor(Size.Width, Size.Height);
+            _previewFrameIndex = -1;
+        }
+        while (_previewFrameIndex < index)
+        {
+            _previewFrameIndex++;
+            _previewCompositor.Step(_gif.Frames[_previewFrameIndex]);
+        }
+        _previewSnapshot = _previewCompositor.Snapshot();
+        return _previewSnapshot;
     }
 
     /// <summary>Streams frames inside the range to the callback; return false to stop early.</summary>
@@ -192,13 +236,16 @@ internal sealed class RecordSource : IDisposable
         if (to <= from) return;
         if (_gif != null)
         {
+            var compositor = _gifNeedsComposite ? new GifCompositor(Size.Width, Size.Height) : null;
             for (var index = 0; index < _gif.Frames.Count; index++)
             {
                 var time = _gifTimes[index];
+                if (time >= to) return;
+                compositor?.Step(_gif.Frames[index]);
                 var next = index + 1 < _gifTimes.Count ? _gifTimes[index + 1] : Duration;
                 if (next <= from) continue;
-                if (time >= to) return;
-                if (!onFrame(_gif.Frames[index], (time < from ? from : time) - from)) return;
+                var frame = compositor != null ? compositor.Snapshot() : (BitmapSource)_gif.Frames[index];
+                if (!onFrame(frame, (time < from ? from : time) - from)) return;
             }
             return;
         }
@@ -234,6 +281,152 @@ internal sealed class RecordSource : IDisposable
     {
         _mp4?.Dispose();
         _thumbnails.Clear();
+        _previewCompositor = null;
+        _previewSnapshot = null;
         Poster = null;
+    }
+
+    private static bool NeedsComposite(BitmapFrame frame, int canvasWidth, int canvasHeight)
+    {
+        if (frame.PixelWidth != canvasWidth || frame.PixelHeight != canvasHeight) return true;
+        var metadata = frame.Metadata as BitmapMetadata;
+        if ((MetaUInt16(metadata, "/imgdesc/Left") ?? 0) != 0 || (MetaUInt16(metadata, "/imgdesc/Top") ?? 0) != 0) return true;
+        return MetaBool(metadata, "/grctlext/TransparencyFlag");
+    }
+
+    private static int? MetaUInt16(ImageMetadata? metadata, string query)
+    {
+        try
+        {
+            if (metadata is BitmapMetadata bitmap && bitmap.ContainsQuery(query) && bitmap.GetQuery(query) is ushort value)
+                return value;
+        }
+        catch { }
+        return null;
+    }
+
+    private static int MetaByte(ImageMetadata? metadata, string query)
+    {
+        try
+        {
+            if (metadata is BitmapMetadata bitmap && bitmap.ContainsQuery(query) && bitmap.GetQuery(query) is byte value)
+                return value;
+        }
+        catch { }
+        return 0;
+    }
+
+    private static bool MetaBool(ImageMetadata? metadata, string query)
+    {
+        try
+        {
+            if (metadata is BitmapMetadata bitmap && bitmap.ContainsQuery(query) && bitmap.GetQuery(query) is bool value)
+                return value;
+        }
+        catch { }
+        return false;
+    }
+
+    // Composites sub-rectangle or transparent GIF frames onto a full logical canvas one frame at a time.
+    private sealed class GifCompositor
+    {
+        private readonly int _width, _height, _stride;
+        private readonly byte[] _canvas;
+        private byte[]? _backup;
+        private byte[] _frameBuffer = Array.Empty<byte>();
+        private int _pendingDisposal;
+        private Int32Rect _previousRect;
+
+        internal GifCompositor(int width, int height)
+        {
+            _width = width; _height = height; _stride = width * 4;
+            _canvas = new byte[_stride * height];
+            for (var index = 3; index < _canvas.Length; index += 4) _canvas[index] = 255;
+        }
+
+        internal void Step(BitmapFrame frame)
+        {
+            if (_pendingDisposal == 2 && !_previousRect.IsEmpty)
+            {
+                var x0 = Math.Clamp(_previousRect.X, 0, _width);
+                var y0 = Math.Clamp(_previousRect.Y, 0, _height);
+                var x1 = Math.Clamp(_previousRect.X + _previousRect.Width, x0, _width);
+                var y1 = Math.Clamp(_previousRect.Y + _previousRect.Height, y0, _height);
+                for (var y = y0; y < y1; y++)
+                {
+                    var row = y * _stride;
+                    for (var x = x0; x < x1; x++)
+                    {
+                        var offset = row + x * 4;
+                        _canvas[offset] = 0; _canvas[offset + 1] = 0; _canvas[offset + 2] = 0; _canvas[offset + 3] = 255;
+                    }
+                }
+            }
+            else if (_pendingDisposal == 3 && _backup != null)
+            {
+                Buffer.BlockCopy(_backup, 0, _canvas, 0, _canvas.Length);
+            }
+
+            var metadata = frame.Metadata as BitmapMetadata;
+            var left = MetaUInt16(metadata, "/imgdesc/Left") ?? 0;
+            var top = MetaUInt16(metadata, "/imgdesc/Top") ?? 0;
+            var disposal = MetaByte(metadata, "/grctlext/Disposal");
+            var transparent = MetaBool(metadata, "/grctlext/TransparencyFlag");
+
+            if (disposal == 3)
+            {
+                _backup ??= new byte[_canvas.Length];
+                Buffer.BlockCopy(_canvas, 0, _backup, 0, _canvas.Length);
+            }
+
+            var fw = frame.PixelWidth;
+            var fh = frame.PixelHeight;
+            var frameStride = fw * 4;
+            var needed = frameStride * fh;
+            if (_frameBuffer.Length < needed) _frameBuffer = new byte[needed];
+            var bgra = frame.Format == PixelFormats.Bgra32
+                ? (BitmapSource)frame
+                : new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
+            bgra.CopyPixels(_frameBuffer, frameStride, 0);
+
+            var copyWidth = Math.Min(fw, _width - left);
+            var copyHeight = Math.Min(fh, _height - top);
+            if (copyWidth > 0 && copyHeight > 0 && left >= 0 && top >= 0)
+            {
+                if (!transparent)
+                {
+                    var rowBytes = copyWidth * 4;
+                    for (var y = 0; y < copyHeight; y++)
+                        Buffer.BlockCopy(_frameBuffer, y * frameStride, _canvas, (top + y) * _stride + left * 4, rowBytes);
+                }
+                else
+                {
+                    for (var y = 0; y < copyHeight; y++)
+                    {
+                        var srcRow = y * frameStride;
+                        var dstRow = (top + y) * _stride + left * 4;
+                        for (var x = 0; x < copyWidth; x++)
+                        {
+                            var si = srcRow + x * 4;
+                            if (_frameBuffer[si + 3] < 128) continue;
+                            var di = dstRow + x * 4;
+                            _canvas[di] = _frameBuffer[si];
+                            _canvas[di + 1] = _frameBuffer[si + 1];
+                            _canvas[di + 2] = _frameBuffer[si + 2];
+                            _canvas[di + 3] = 255;
+                        }
+                    }
+                }
+            }
+            _pendingDisposal = disposal;
+            _previousRect = new Int32Rect(left, top, fw, fh);
+        }
+
+        internal BitmapSource Snapshot()
+        {
+            var image = BitmapSource.Create(_width, _height, 96, 96, PixelFormats.Bgra32, null, _canvas, _stride);
+            image.Freeze();
+            return image;
+        }
     }
 }
